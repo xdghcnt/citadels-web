@@ -60,7 +60,8 @@ test("special construction identifies only public departing and arriving instanc
     ]) {
         const {game, messages} = fixture();
         const city = ["market", "framework", "temple"].map(district);
-        const oldSource = city[1], building = district(kind);
+        const sourceId = "district-42", building = district(kind);
+        city[1].instanceId = sourceId;
         game.room.playerDistricts[0] = city;
         hand(game, [building, district("castle")]);
         game.room.buildDistricts = 0;
@@ -73,7 +74,7 @@ test("special construction identifies only public departing and arriving instanc
         assert.equal(signals.length, 1, event);
         assert.ok(signals[0].target.has("spectator"));
         const moves = [];
-        if (sourceEffect) moves.push({instanceId: oldSource.instanceId, from: {slot: 0, index: 1}, effect: sourceEffect});
+        if (sourceEffect) moves.push({instanceId: sourceId, from: {slot: 0, index: 1}, effect: sourceEffect});
         moves.push({instanceId: building.instanceId, to: {slot: 0, index: city.length - 1}, effect: kind === "manor" ? "framework" : kind});
         assert.deepEqual(JSON.parse(JSON.stringify(signals[0].data.cityAction)), {type: "construction", moves});
         assert.equal(game.getSnapshot().room.cityAction, undefined);
@@ -83,7 +84,9 @@ test("special construction identifies only public departing and arriving instanc
 test("Arsenal snapshots both positions before removal even when the target precedes it in the same city", () => {
     for (const owner of [0, 1]) {
         const {game, messages} = fixture();
-        const chest = district("old_chest"), arsenal = district("arsenal");
+        const chest = {...district("old_chest"), instanceId: "district-20"};
+        const arsenal = {...district("arsenal"), instanceId: "district-21"};
+        const chestId = chest.instanceId, arsenalId = arsenal.instanceId;
         game.room.playerDistricts[0] = [owner === 0 ? chest : district("temple"), arsenal];
         if (owner === 1) game.room.playerDistricts[1] = [chest];
         game.userEvent("host", "arsenal-destroy", [owner, 0, 1]);
@@ -95,9 +98,10 @@ test("Arsenal snapshots both positions before removal even when the target prece
         assert.equal(cityAction.type, "arsenal");
         assert.equal(packets[0].data.rankEightAction, null);
         assert.deepEqual(cityAction.moves.map(move => [move.instanceId, move.from]), [
-            [chest.instanceId, {slot: owner, index: 0}], [arsenal.instanceId, {slot: 0, index: 1}]
+            [chestId, {slot: owner, index: 0}], [arsenalId, {slot: 0, index: 1}]
         ]);
-        assert.equal(payoutReceipts[0].sourceId, chest.instanceId);
+        assert.equal(payoutReceipts[0].sourceId, chestId);
+        assert.deepEqual(game.state.districtDiscard, [district("old_chest"), district("arsenal")]);
     }
 });
 
@@ -119,7 +123,7 @@ test("district activations publish the source and actual signed amounts once for
     assert.ok(packets.every(message => message.target.has("spectator")));
     assert.deepEqual(districtReceipts(messages), city.map((source, index) => ({
         slot: 0, character: "8_1", district: source.type, sourceId: source.instanceId,
-        ...[{gold: 1, cards: -1}, {gold: -2, cards: 1}, {gold: -3, cards: 0}, {gold: 0, cards: 0, points: 1}][index]
+        ...[{gold: 1, cards: -1}, {gold: -2, cards: 1}, {gold: -2, cards: 0}, {gold: 0, cards: 0, points: 1}][index]
     })));
     assert.equal(game.getSnapshot().room.payoutReceipts, undefined);
 });
@@ -131,9 +135,13 @@ test("Abbot's coin travels from the richest target once, to the portrait actuall
         if (witched) Object.assign(game.room, {witched: "5_2", witchedstate: 1});
         game.state.players[0].action = "abbat-action";
         game.room.playerGold[1] = 30;
+        if (witched) game.room.playerCharacter[1] = ["4_1"];
         for (const target of [0, 2, 1, 1]) game.userEvent("host", "abbat-steal", [target]);
         const transfers = messages.flatMap(m => m.data?.payoutReceipts || []);
-        assert.deepEqual(transfers, [{slot: 0, character: witched ? "1_2" : "5_2", role: "5_2", fromSlot: 1, gold: 1, cards: 0}]);
+        assert.deepEqual(transfers, [
+            {slot: 0, character: witched ? "1_2" : "5_2", role: "5_2", fromSlot: 1, gold: 1, cards: 0},
+            {slot: 1, character: witched ? "4_1" : null, role: "5_2", gold: -1, cards: 0}
+        ]);
         assert.equal(game.room.playerGold[1], 29);
     }
 });
@@ -193,11 +201,48 @@ test('Workshop discounts current hand per source and preserves discount on theft
  hand(game,[district('manor'),district('factory')]);
  game.slotEventHandlers['architects-workshop-action'](0,0);game.slotEventHandlers['architects-workshop-action'](0,0);
  game.slotEventHandlers['architects-workshop-action'](0,1);
- assert.equal(game.room.playerGold[0],14);assert.equal(game.state.alchemistCoins,0);
+ assert.equal(game.room.playerGold[0],16);assert.equal(game.state.alchemistCoins,0);
  assert.deepEqual(game.state.players[0].hand.map(c=>c.buildDiscount),[2,2]);
  game.room.currentPlayer=1;game.state.players[1].action='wizard-player-action';
  game.slotEventHandlers['wizard-choose-player'](1,0);game.slotEventHandlers['wizard-choose-card'](1,0);
  assert.equal(game.state.players[1].hand[0].buildDiscount,2);
+});
+
+test('ordinary gold uses the configured base once and only records the actual mine bonus', () => {
+    const {game} = playingRoom({rules: {resourceGold: 4, resourceCards: 1}});
+    assert.equal(game.room.playerGold[0], 2);
+    game.room.playerDistricts[0] = ['gold_mine', 'gold_mine'].map(district);
+    game.userEvent('host', 'take-resources', ['coins']);
+    game.userEvent('host', 'take-resources', ['coins']);
+    assert.equal(game.room.playerGold[0], 8);
+    const history = game.room.roleHistory['8_1'];
+    assert.deepEqual(history.actions, [{type: 'resource', gold: 6, cards: 0}]);
+    assert.deepEqual(history.districts, [{district: 'gold_mine', gold: 2}]);
+});
+
+test('custom card choice survives restore and stays separate from Tower, Observatory and Library', () => {
+    for (const [base, extras, keep] of [[1, [], 1], [4, [], 1], [3, ['observatory'], 1], [4, ['observatory', 'library'], 5]]) {
+        const {game} = playingRoom({rules: {resourceGold: 3, resourceCards: base}});
+        game.room.playerDistricts[0] = ['divination_tower', ...extras].map(district);
+        const restored = fixture().game;
+        restored.setSnapshot(JSON.parse(JSON.stringify(game.getSnapshot())));
+        assert.equal(restored.room.gameSetup.rules.resourceGold, 3);
+        assert.equal(restored.room.gameSetup.rules.resourceCards, base);
+        const handSize = restored.room.playerHand[0];
+        const player = restored.state.players[0];
+        restored.userEvent('host', 'divination-tower-action', [0]);
+        assert.equal(player.choose.length, 3);
+        restored.userEvent('host', 'district-peek-close', []);
+        restored.userEvent('host', 'take-resources', ['card']);
+        if (keep === 1) {
+            assert.equal(player.choose.length, base + Number(extras.includes('observatory')));
+            restored.userEvent('host', 'take-card', [player.choose.length - 1]);
+        }
+        assert.equal(restored.room.phase, 2);
+        assert.equal(restored.room.playerHand[0], handSize + keep);
+        const effects = restored.room.roleHistory['8_1'].districts;
+        assert.equal(effects.some(effect => effect.district === 'observatory'), extras.includes('observatory'));
+    }
 });
 
 test('Tower privately peeks before resources, cannot take a peeked card and resumes role',()=>{
@@ -205,13 +250,29 @@ test('Tower privately peeks before resources, cannot take a peeked card and resu
  game.state.districtDeck=[district('manor'),district('temple'),district('church'),district('market'),district('castle')];
  game.state.players[0].action='warlord-action';const before=JSON.stringify(game.state.districtDeck);
  game.slotEventHandlers['divination-tower-action'](0,0);
- assert.equal(game.room.phase,3);assert.equal(game.state.players[0].choose.length,4);
+ assert.equal(game.room.phase,3);
+ assert.deepEqual(game.state.players[0].choose.map(card => card.type), ['manor', 'temple', 'church']);
  assert.equal(game.room.tookResource,false);game.slotEventHandlers['take-card'](0,0);
  assert.equal(game.room.playerHand[0],0);assert.equal(JSON.stringify(game.state.districtDeck),before);
  assert.ok(messages.filter(m=>m.event==='state').every(m=>!('choose' in m.data)));
  game.slotEventHandlers['district-peek-close'](0);
  assert.equal(game.room.phase,2);assert.equal(game.state.players[0].action,'warlord-action');
  game.slotEventHandlers['divination-tower-action'](0,0);assert.equal(game.room.phase,2);
+});
+
+test('Tower always previews three cards while only the actual resource draw scales with Observatories', () => {
+    for (const count of [0, 1, 2]) {
+        const {game} = fixture();
+        game.room.playerDistricts[0] = [district('divination_tower'), ...Array.from({length: count}, () => district('observatory'))];
+        const deck = ['manor', 'temple', 'church', 'market', 'castle'].map(district);
+        game.state.districtDeck = deck.slice();
+        game.userEvent('host', 'divination-tower-action', [0]);
+        assert.deepEqual(game.state.players[0].choose, deck.slice(0, 3));
+        assert.notEqual(game.state.players[0].choose[0], deck[0]);
+        game.userEvent('host', 'district-peek-close', []);
+        game.userEvent('host', 'take-resources', ['card']);
+        assert.deepEqual(game.state.players[0].choose, deck.slice(0, 2 + count));
+    }
 });
 
 test('Conspiracies keep latest distinct targets within capacity and never publish roles',()=>{
@@ -284,7 +345,7 @@ test('income counts premium basic and each magic school, resources use each mine
 test('live score uses new bonuses and each scoring instance without a color for Bridge',()=>{
  const {game}=fixture();game.room.playerDistricts[0]=[district('stone_bridge'),district('catacombs'),{...district('winery'),wineAge:5},district('dragon_gate'),district('dragon_gate')];
  game.slotEventHandlers['take-resources'](0,'coins');
- assert.equal(game.room.playerScore[0],33); // nominal20 + fixed13
+ assert.equal(game.room.playerScore[0],31); // nominal20 + fixed11
 });
 test('specific Framework and Arsenal sources are consumed, preserving another copy',()=>{
  const {game}=fixture();const f0={...district('framework'),decoration:1},f1={...district('framework'),decoration:2};
@@ -563,7 +624,7 @@ test('destroying and drawing a discounted district restores its full constructio
  game.room.playerDistricts[0]=[district('architects_workshop')];hand(game,[card]);
  game.slotEventHandlers['architects-workshop-action'](0,0);
  game.slotEventHandlers.build(0,0);
- assert.equal(card.buildDiscount,1);assert.equal(game.room.playerGold[0],15);
+ assert.equal(card.buildDiscount,1);assert.equal(game.room.playerGold[0],16);
  game.state.players[0].action='warlord-action';game.slotEventHandlers.destroy(0,0,1);
  assert.equal(game.state.districtDiscard[0],card);assert.equal(card.cost,3);
  game.state.districtDeck=[];game.slotEventHandlers['take-resources'](0,'card');
@@ -668,7 +729,8 @@ test('Den payment clears discounts only on cards actually discarded after a succ
 
 test('Old Chest pays its owner once for a successful Warlord destruction and updates Imperial Treasury', () => {
     const {game, messages} = fixture();
-    const chest = district('old_chest');
+    const chestId = 'district-42';
+    const chest = {...district('old_chest'), instanceId: chestId};
     const treasury = district('imperial_treasury');
     game.room.playerDistricts[1] = [chest, treasury];
     game.state.players[0].action = 'warlord-action';
@@ -686,7 +748,7 @@ test('Old Chest pays its owner once for a successful Warlord destruction and upd
     assert.deepEqual(game.state.districtDiscard, [chest]);
     assert.equal(game.room.playerScore[1], treasury.cost + 23);
     assert.deepEqual(districtReceipts(messages), [{slot: 1, character: null, district: "old_chest",
-        sourceId: chest.instanceId, removedIndex: 0, gold: 3, cards: 0}]);
+        sourceId: chestId, removedIndex: 0, gold: 3, cards: 0}]);
 });
 
 test('Old Chest pays its new owner when an Arsenal destroys it after a Marshal seizure', () => {
@@ -859,5 +921,46 @@ test('a Witch handoff shows the ordinary resource and the retained role bonus on
         const expected = gold || cards ? {slot: 1, turnId: 1, character: '1_2', role, gold, cards} : undefined;
         assert.deepEqual(receipt.data.abilityGain, expected);
         assert.equal(game.getSnapshot().room.abilityGain, undefined);
+    }
+});
+
+test("each Fountain of Fortune discounts one physical hand card privately and stacks with the Workshop", t => {
+    const {game, messages} = fixture();
+    const first = district("manor"), last = district("manor");
+    hand(game, [first, last]);
+    game.room.playerDistricts[0] = ["architects_workshop", "masons_guild", "masons_guild"].map(district);
+    game.room.playerGold[0] = 1;
+    game.userEvent("host", "architects-workshop-action", [0]);
+    assert.equal(first.buildDiscount, undefined);
+    game.room.playerGold[0] = 2;
+    game.userEvent("host", "architects-workshop-action", [0]);
+    assert.equal(game.room.playerGold[0], 0);
+    assert.equal(first.buildDiscount, 1);
+    game.room.tookResource = true;
+    messages.length = 0;
+    t.mock.method(Math, "random", () => .99);
+    game.userEvent("host", "end-turn", []);
+    assert.equal(first.buildDiscount, 1);
+    assert.equal(last.buildDiscount, 3);
+    assert.equal(last.cost, 3);
+    assert.equal(require("../public/setup").getBuildCost([], last), 0);
+    const effects = districtReceipts(messages).filter(effect => effect.district === "masons_guild");
+    assert.equal(new Set(effects.map(effect => effect.sourceId)).size, 2);
+    for (const m of messages.filter(m => m.event === "state"))
+        assert.doesNotMatch(JSON.stringify(m.data), /buildDiscount/);
+    const restored = playingRoom().game;
+    restored.setSnapshot(JSON.parse(JSON.stringify(game.getSnapshot())));
+    assert.deepEqual(restored.state.players[0].hand.map(card => card.buildDiscount), [1, 3]);
+});
+
+test("the Fountain skips an empty hand before the Park draws regardless of city order", () => {
+    for (const types of [["park", "masons_guild"], ["masons_guild", "park"]]) {
+        const {game, messages} = fixture();
+        game.room.playerDistricts[0] = types.map(district);
+        game.room.tookResource = true;
+        game.userEvent("host", "end-turn", []);
+        assert.equal(game.state.players[0].hand.length, 2);
+        assert.ok(game.state.players[0].hand.every(card => !card.buildDiscount));
+        assert.deepEqual(districtReceipts(messages).map(r => r.district), ["park"]);
     }
 });
